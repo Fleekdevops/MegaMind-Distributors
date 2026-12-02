@@ -1,25 +1,76 @@
-// Vercel serverless function: POST /api/ask   body: { "q": "customer question" }
-// The OpenAI key lives ONLY here, as an environment variable. It is never sent to the browser.
+// Cloudflare Pages Function: POST /api/ask   body: { "q": "customer question" }
+// Uses Cloudflare Workers AI (no API key needed) and Workers KV (to store the FAQ).
 //
-// Environment variables (Vercel > Project > Settings > Environment Variables):
-//   OPENAI_API_KEY            required  (secret)
-//   OPENAI_MODEL              optional  (default: gpt-4o-mini)
-//   AUTO_PUBLISH              optional  ("true" = add good answers to the public FAQ, "false" = save for review only)
-//   BUSINESS_PHONE            optional  (default: 0185 746 042)
-//   DAILY_LIMIT               optional  (max questions per day for the whole site, default 300)
-//   UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN  (added automatically when you add Upstash Redis in Vercel Storage)
+// Bindings to add in the Pages project (Settings > Bindings):
+//   AI      -> Workers AI
+//   FAQ_KV  -> a KV namespace
+// Optional variables (Settings > Variables and Secrets):
+//   AI_MODEL (default @cf/meta/llama-3.1-8b-instruct), AUTO_PUBLISH ("true"/"false"),
+//   BUSINESS_PHONE (default 0185 746 042), DAILY_LIMIT (default 200)
 
-const MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
-const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
-const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
-const PHONE = process.env.BUSINESS_PHONE || "0185 746 042";
-const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || "300", 10);
+const FAQ_KEY = "faq";
+const PENDING_KEY = "faq-pending";
 const PER_HOUR = 8;
-const FAQ_KEY = "megamind:faq";
-const PENDING_KEY = "megamind:faq:pending";
 const MAX_FAQ = 60;
 
-const SYSTEM = `You are the website assistant for Megamind Distributors, a hardware, plumbing and home finishing supplier in Kenya.
+const json = (body, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+
+const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+const looksLikePrice = (s) => /ksh|kes|shilling|\bbob\b|\/=|\d\s*(?:ksh|kes)|price\s*(?:is|of|:)?\s*\d/i.test(s);
+
+async function bump(kv, key, ttl) {
+  const n = (parseInt(await kv.get(key), 10) || 0) + 1;
+  await kv.put(key, String(n), { expirationTtl: ttl });
+  return n;
+}
+
+async function saveToList(kv, key, item) {
+  let list = [];
+  try { list = JSON.parse((await kv.get(key)) || "[]"); } catch (e) { list = []; }
+  const nq = norm(item.q);
+  if (list.some((x) => norm(x.q) === nq || norm(x.q).includes(nq) || nq.includes(norm(x.q)))) return false;
+  list.push({ q: item.q, a: item.a, ts: Date.now() });
+  if (list.length > MAX_FAQ) list = list.slice(list.length - MAX_FAQ);
+  await kv.put(key, JSON.stringify(list));
+  return true;
+}
+
+function parseModelOutput(r) {
+  let t = r && (r.response !== undefined ? r.response : (r.result && r.result.response));
+  if (t === undefined && r && r.choices && r.choices[0] && r.choices[0].message) t = r.choices[0].message.content;
+  if (t && typeof t === "object") return { obj: t, text: "" };
+  t = String(t || "").trim();
+  const a = t.indexOf("{"), b = t.lastIndexOf("}");
+  if (a !== -1 && b > a) {
+    try { return { obj: JSON.parse(t.slice(a, b + 1)), text: t }; } catch (e) { /* fall through */ }
+  }
+  return { obj: null, text: t };
+}
+
+export async function onRequestPost({ request, env }) {
+  if (!env.AI || !env.FAQ_KV) return json({ error: "The assistant is not set up yet." }, 503);
+  const PHONE = env.BUSINESS_PHONE || "0185 746 042";
+  const DAILY_LIMIT = parseInt(env.DAILY_LIMIT || "200", 10);
+  const MODEL = env.AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
+
+  let body = {};
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const q = String((body && body.q) || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (q.length < 5) return json({ error: "Please type a longer question." }, 400);
+
+  try {
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const hour = Math.floor(Date.now() / 3600000), day = Math.floor(Date.now() / 86400000);
+    if ((await bump(env.FAQ_KV, "rl:" + ip + ":" + hour, 3700)) > PER_HOUR)
+      return json({ error: "Too many questions from your connection. Please try again later or ask us on WhatsApp." }, 429);
+    if ((await bump(env.FAQ_KV, "day:" + day, 90000)) > DAILY_LIMIT)
+      return json({ error: "The assistant is very busy today. Please ask us on WhatsApp." }, 429);
+
+    const SYSTEM = `You are the website assistant for Megamind Distributors, a hardware, plumbing and home finishing supplier in Kenya.
 
 FACTS YOU MAY USE (nothing else about the business):
 - Main shop: Nairobi. Open Monday to Saturday, 8am to 5pm.
@@ -41,94 +92,36 @@ Reply ONLY with JSON in this shape:
 - faq_worthy: true only if the question and answer would help many customers AND contain no personal details, no prices and no one-off situations.
 - faq_question: generic wording without names, phone numbers or places specific to one customer.`;
 
-async function redis(cmd) {
-  const r = await fetch(URL_, {
-    method: "POST",
-    headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" },
-    body: JSON.stringify(cmd),
-  });
-  const j = await r.json();
-  if (j.error) throw new Error(j.error);
-  return j.result;
-}
-
-async function overLimit(ip) {
-  const hour = Math.floor(Date.now() / 3600000);
-  const day = Math.floor(Date.now() / 86400000);
-  const k1 = "megamind:rl:" + ip + ":" + hour;
-  const n = await redis(["INCR", k1]);
-  if (n === 1) await redis(["EXPIRE", k1, 3700]);
-  if (n > PER_HOUR) return "Too many questions from your connection. Please try again later or ask us on WhatsApp.";
-  const k2 = "megamind:day:" + day;
-  const d = await redis(["INCR", k2]);
-  if (d === 1) await redis(["EXPIRE", k2, 90000]);
-  if (d > DAILY_LIMIT) return "The assistant is very busy today. Please ask us on WhatsApp.";
-  return null;
-}
-
-const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
-const looksLikePrice = (s) => /ksh|kes|shilling|\bbob\b|\/=|\d\s*(?:ksh|kes)|price\s*(?:is|of|:)?\s*\d/i.test(s);
-
-async function saveToList(key, item) {
-  let list = [];
-  try { list = JSON.parse((await redis(["GET", key])) || "[]"); } catch (e) { list = []; }
-  const nq = norm(item.q);
-  if (list.some((x) => norm(x.q) === nq || norm(x.q).includes(nq) || nq.includes(norm(x.q)))) return false;
-  list.push({ q: item.q, a: item.a, ts: Date.now() });
-  if (list.length > MAX_FAQ) list = list.slice(list.length - MAX_FAQ);
-  await redis(["SET", key, JSON.stringify(list)]);
-  return true;
-}
-
-module.exports = async (req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  if (req.method !== "POST") return res.status(405).json({ error: "POST only" });
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey || !URL_ || !TOKEN) return res.status(503).json({ error: "The assistant is not set up yet." });
-
-  let body = req.body;
-  if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = {}; } }
-  const q = String((body && body.q) || "").replace(/\s+/g, " ").trim().slice(0, 300);
-  if (q.length < 5) return res.status(400).json({ error: "Please type a longer question." });
-
-  try {
-    const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || "unknown";
-    const blocked = await overLimit(ip);
-    if (blocked) return res.status(429).json({ error: blocked });
-
-    const r = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: MODEL,
-        temperature: 0.3,
-        max_tokens: 350,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: SYSTEM },
-          { role: "user", content: "Customer question: " + q },
-        ],
-      }),
+    const r = await env.AI.run(MODEL, {
+      messages: [
+        { role: "system", content: SYSTEM },
+        { role: "user", content: "Customer question: " + q },
+      ],
+      max_tokens: 350,
+      temperature: 0.3,
     });
-    if (!r.ok) return res.status(502).json({ error: "The assistant could not answer right now." });
-    const data = await r.json();
-    let out = {};
-    try { out = JSON.parse(data.choices[0].message.content); } catch (e) { out = {}; }
+    const { obj, text } = parseModelOutput(r);
+    const out = obj || { relevant: true, faq_worthy: false, answer: text };
     const answer = String(out.answer || "").trim().slice(0, 700);
-    if (!answer) return res.status(502).json({ error: "The assistant could not answer right now." });
+    if (!answer) return json({ error: "The assistant could not answer right now." }, 502);
 
     let added = false, faqQ = "";
-    const good = out.relevant === true && out.faq_worthy === true && !looksLikePrice(answer) && typeof out.faq_question === "string";
+    const good = obj && out.relevant === true && out.faq_worthy === true && !looksLikePrice(answer) && typeof out.faq_question === "string";
     if (good) {
       faqQ = out.faq_question.trim().slice(0, 140);
       if (faqQ.length >= 8) {
-        const auto = String(process.env.AUTO_PUBLISH || "true").toLowerCase() !== "false";
-        const saved = await saveToList(auto ? FAQ_KEY : PENDING_KEY, { q: faqQ, a: answer });
+        const auto = String(env.AUTO_PUBLISH || "true").toLowerCase() !== "false";
+        const saved = await saveToList(env.FAQ_KV, auto ? FAQ_KEY : PENDING_KEY, { q: faqQ, a: answer });
         added = auto && saved;
       }
     }
-    return res.status(200).json({ answer, added, q: added ? faqQ : "" });
+    return json({ answer, added, q: added ? faqQ : "" });
   } catch (e) {
-    return res.status(500).json({ error: "Something went wrong. Please ask us on WhatsApp." });
+    return json({ error: "Something went wrong. Please ask us on WhatsApp." }, 500);
   }
-};
+}
+
+export async function onRequest({ request }) {
+  // Any method other than POST
+  return json({ error: "POST only" }, 405);
+}
