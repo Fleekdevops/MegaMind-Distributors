@@ -39,16 +39,36 @@ async function saveToList(kv, key, item) {
   return true;
 }
 
+function firstJsonObject(t) {
+  const start = t.indexOf("{");
+  if (start === -1) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) {
+        try { return JSON.parse(t.slice(start, i + 1)); } catch (e) { return null; }
+      }
+    }
+  }
+  return null;
+}
+
 function parseModelOutput(r) {
   let t = r && (r.response !== undefined ? r.response : (r.result && r.result.response));
   if (t === undefined && r && r.choices && r.choices[0] && r.choices[0].message) t = r.choices[0].message.content;
   if (t && typeof t === "object") return { obj: t, text: "" };
   t = String(t || "").trim();
-  const a = t.indexOf("{"), b = t.lastIndexOf("}");
-  if (a !== -1 && b > a) {
-    try { return { obj: JSON.parse(t.slice(a, b + 1)), text: t }; } catch (e) { /* fall through */ }
-  }
-  return { obj: null, text: t };
+  return { obj: firstJsonObject(t), text: t };
 }
 
 export async function onRequestPost({ request, env }) {
