@@ -121,7 +121,7 @@ Reply ONLY with JSON in this shape:
       temperature: 0.3,
     });
     const { obj, text } = parseModelOutput(r);
-    const out = obj || { relevant: true, faq_worthy: false, answer: text };
+    const out = obj || { relevant: true, faq_worthy: false, answer: text.includes("{") ? "" : text };
     const answer = String(out.answer || "").trim().slice(0, 700);
     if (!answer) return json({ error: "The assistant could not answer right now." }, 502);
 
