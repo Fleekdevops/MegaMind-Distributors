@@ -126,9 +126,10 @@ Reply ONLY with JSON in this shape:
     if (!answer) return json({ error: "The assistant could not answer right now." }, 502);
 
     let added = false, faqQ = "";
-    const askedPrice = /price|cost|how much|stock|available|bei|gharama|ngapi/i.test(q);
-const good = obj && out.relevant === true && out.faq_worthy === true && !askedPrice
-  && !looksLikePrice(answer) && !/whatsapp/i.test(answer) && typeof out.faq_question === "string";
+        const askedPrice = /price|cost|how much|stock|available|bei|gharama|ngapi/i.test(q);
+    const good = obj && out.relevant === true && out.faq_worthy === true && !askedPrice
+      && !looksLikePrice(answer) && !/whatsapp/i.test(answer) && typeof out.faq_question === "string";
+    if (good) {
       faqQ = out.faq_question.trim().slice(0, 140);
       if (faqQ.length >= 8) {
         const auto = String(env.AUTO_PUBLISH || "true").toLowerCase() !== "false";
